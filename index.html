@@ -625,21 +625,42 @@ function renderResults() {
       .catch(() => { state.mode = "offline"; document.getElementById("status").textContent = statusLine(); });
   }
 
-  // live refresh: bars glide to the new numbers as more people vote
-  if (pollTimer) clearInterval(pollTimer);
-  if (SCRIPT_URL) pollTimer = setInterval(async () => {
-    try {
-      const r = await fetchResults();
-      const grew = !state.results || r.total !== state.results.total;
-      state.results = r;
-      if (state.screen !== "results") return;
-      document.getElementById("total").innerHTML = totalLine();
-      document.getElementById("status").textContent = statusLine();
-      [0, 1, 2, 3].forEach(fillChart);
-      if (grew) Sound.drum();
-    } catch (e) { /* keep showing the last numbers */ }
-  }, 8000);
+  startPolling();
 }
+
+/* live refresh: bars glide to the new numbers as more people vote.
+   Checks every 5 s, pauses while the phone screen is off or the tab is hidden,
+   and stops after 15 minutes on visitors' phones (presenter view never stops). */
+const POLL_MS = 5000, POLL_LIMIT_MS = 15 * 60 * 1000;
+let pollStarted = 0, pollBusy = false;
+async function pollOnce() {
+  if (pollBusy || state.screen !== "results" || document.hidden) return;
+  if (!state.presenter && Date.now() - pollStarted > POLL_LIMIT_MS) { clearInterval(pollTimer); pollTimer = null; return; }
+  pollBusy = true;
+  try {
+    const r = await fetchResults();
+    const grew = !state.results || r.total !== state.results.total;
+    state.results = r;
+    if (state.screen !== "results") return;
+    document.getElementById("total").innerHTML = totalLine();
+    document.getElementById("status").textContent = statusLine();
+    [0, 1, 2, 3].forEach(fillChart);
+    if (grew) Sound.drum();
+  } catch (e) { /* keep showing the last numbers */ }
+  finally { pollBusy = false; }
+}
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+  if (!SCRIPT_URL) return;
+  pollStarted = Date.now();
+  pollTimer = setInterval(pollOnce, POLL_MS);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || state.screen !== "results") return;
+  if (!pollTimer) startPolling();   // came back after the 15-minute stop
+  pollOnce();                        // refresh straight away on return
+});
 
 function renderEnd() {
   const t = L();
