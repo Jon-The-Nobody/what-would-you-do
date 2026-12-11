@@ -100,6 +100,22 @@
   .opt.picked .letter { border-color: var(--black); color: var(--black); }
   .opt.faded { opacity: 0.35; }
 
+  .back {
+    display: block; margin: 22px auto 0; background: none; border: 0; padding: 12px 18px;
+    color: var(--mute); font-weight: 600; text-decoration: underline; text-underline-offset: 4px;
+  }
+  .review { display: grid; gap: 12px; margin-top: 22px; }
+  .rev {
+    display: grid; gap: 8px; text-align: left; background: none; border: 1px solid var(--mag);
+    border-radius: 16px; padding: 14px 16px;
+  }
+  .rev-title { font-family: var(--display); font-weight: 700; font-size: 22px; line-height: 1; }
+  .rev-pick { display: grid; grid-template-columns: 32px 1fr; gap: 12px; align-items: center; }
+  .rev-pick .letter {
+    width: 32px; height: 32px; border-radius: 50%; background: var(--mag); color: var(--black);
+    display: grid; place-items: center; font-family: var(--display); font-weight: 900; font-size: 18px;
+  }
+
   /* counting */
   .counting { text-align: left; padding-top: 30px; }
 
@@ -207,6 +223,8 @@ const T = {
     demo: "Demo data. Live results aren't connected yet.",
     offline: "Live results couldn't load. Check your internet connection, then refresh this page.",
     toMessage: "See our message", back: "Back to the results",
+    backBtn: "Back", reviewTitle: "Your answers", reviewLede: "Tap an answer to change it. Nothing is sent until you submit.",
+    submit: "Submit my answers", change: "Change my answers", changeNote: "Your new answers replace your old ones.",
     closingLede: "None of these choices is wrong. Each one is a decision about what you put first.",
     tagline: "Built by Effort, Sustained by Balance",
     cta: "Effort builds the nation. Balance sustains it. Unity in hard work leads to a better future.",
@@ -227,6 +245,8 @@ const T = {
     demo: "Data contoh. Keputusan langsung belum disambungkan.",
     offline: "Keputusan langsung tidak dapat dimuatkan. Semak sambungan internet anda, kemudian muat semula halaman ini.",
     toMessage: "Lihat mesej kami", back: "Kembali ke keputusan",
+    backBtn: "Kembali", reviewTitle: "Jawapan anda", reviewLede: "Ketik jawapan untuk mengubahnya. Tiada apa-apa dihantar sehingga anda tekan hantar.",
+    submit: "Hantar jawapan saya", change: "Ubah jawapan saya", changeNote: "Jawapan baharu anda akan menggantikan jawapan lama.",
     closingLede: "Tiada pilihan yang salah. Setiap pilihan ialah keputusan tentang apa yang anda utamakan.",
     tagline: "Dibina dengan Usaha, Mampan dengan Keseimbangan",
     cta: "Usaha membina negara. Keseimbangan mengekalkannya. Perpaduan dalam kerja keras membawa masa depan yang lebih baik.",
@@ -240,6 +260,10 @@ const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const STORE_KEY = "kerjaMampanVote_v1";
 
 /* ---------------- state ---------------- */
+function makeId() {
+  try { if (crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+  return "v" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
 const params = new URLSearchParams(location.search);
 if (params.has("reset")) { try { localStorage.removeItem(STORE_KEY); } catch (e) {} }
 let saved = null;
@@ -250,6 +274,9 @@ const state = {
   screen: params.has("results") ? "results" : "start",
   q: 0,
   answers: saved ? saved.answers : [],
+  voterId: (saved && saved.id) || makeId(),
+  submitted: !!(saved && saved.answers && saved.answers.length === 4),
+  editing: false,    // true when changing one answer from the review screen
   results: null,     // {total, counts:{q1:{A,B,C},...}}
   mode: "live",      // live | demo | offline
   presenter: params.has("results")
@@ -487,7 +514,7 @@ async function fetchResults() {
 }
 async function submitVote(answers) {
   if (!SCRIPT_URL) { state.mode = "demo"; return demoResults(); }
-  const body = JSON.stringify({ q1: answers[0], q2: answers[1], q3: answers[2], q4: answers[3], lang: state.lang });
+  const body = JSON.stringify({ q1: answers[0], q2: answers[1], q3: answers[2], q4: answers[3], lang: state.lang, id: state.voterId });
   // text/plain body keeps this a "simple" request, so Apps Script accepts it without a CORS preflight
   const res = await withTimeout(fetch(SCRIPT_URL, { method: "POST", body }), 12000);
   const json = await res.json();
@@ -514,6 +541,7 @@ function render() {
   const s = state.screen;
   if (s === "start") renderStart();
   else if (s === "q") renderQuestion();
+  else if (s === "review") renderReview();
   else if (s === "counting") renderCounting();
   else if (s === "results") renderResults(false);
   else if (s === "end") renderEnd();
@@ -549,24 +577,67 @@ function renderQuestion() {
       <p class="scenario">${esc(d.text)}</p>
       <div class="options" role="group" aria-label="${esc(d.title)}">
         ${d.opts.map((o, i) => `
-          <button type="button" class="opt" data-i="${i}">
+          <button type="button" class="opt ${state.answers[state.q] === LETTERS[i] ? "picked" : ""}" data-i="${i}" aria-pressed="${state.answers[state.q] === LETTERS[i]}">
             <span class="letter" aria-hidden="true">${LETTERS[i]}</span>
             <span>${esc(o)}</span>
           </button>`).join("")}
       </div>
+      <button type="button" class="back" id="backBtn">${esc(t.backBtn)}</button>
     </section>`;
+  document.getElementById("backBtn").addEventListener("click", () => {
+    Sound.init(); Sound.tap();
+    if (state.editing) { state.editing = false; setScreen("review"); }
+    else if (state.q > 0) { state.q -= 1; setScreen("q"); }
+    else setScreen("start");
+  });
   let locked = false;
   app.querySelectorAll(".opt").forEach((btn) => btn.addEventListener("click", () => {
     if (locked) return; locked = true;
     Sound.init(); Sound.tudum();
     const i = Number(btn.dataset.i);
-    app.querySelectorAll(".opt").forEach((b) => b.classList.add(b === btn ? "picked" : "faded"));
+    app.querySelectorAll(".opt").forEach((b) => { b.classList.remove("picked", "faded"); b.classList.add(b === btn ? "picked" : "faded"); });
     state.answers[state.q] = LETTERS[i];
     setTimeout(() => {
-      if (state.q < 3) { state.q += 1; setScreen("q"); }
-      else finishVoting();
+      if (state.editing) { state.editing = false; setScreen("review"); }
+      else if (state.q < 3) { state.q += 1; setScreen("q"); }
+      else setScreen("review");
     }, REDUCED ? 250 : 900);
   }));
+}
+
+function renderReview() {
+  const t = L();
+  Pulse.setBpm(BPM_BY_STEP[4]);
+  app.innerHTML = `
+    <section class="screen">
+      <h2>${esc(t.reviewTitle)}</h2>
+      <p class="note">${esc(state.submitted ? t.changeNote : t.reviewLede)}</p>
+      <div class="review">
+        ${DILEMMAS.map((dl, qi) => {
+          const d = dl[state.lang], a = state.answers[qi], i = LETTERS.indexOf(a);
+          return `
+            <button type="button" class="rev" data-q="${qi}">
+              <span class="rev-title">${esc(d.title)}</span>
+              <span class="rev-pick"><span class="letter" aria-hidden="true">${esc(a || "?")}</span>${esc(i >= 0 ? d.opts[i] : "")}</span>
+            </button>`;
+        }).join("")}
+      </div>
+      <button class="primary" id="submitBtn" type="button">${esc(t.submit)}</button>
+      <button type="button" class="back" id="backBtn">${esc(t.backBtn)}</button>
+    </section>`;
+  app.querySelectorAll(".rev").forEach((b) => b.addEventListener("click", () => {
+    Sound.init(); Sound.tap();
+    state.q = Number(b.dataset.q); state.editing = true; setScreen("q");
+  }));
+  document.getElementById("submitBtn").addEventListener("click", () => {
+    if (state.answers.filter(Boolean).length < 4) return;
+    Sound.init(); finishVoting();
+  });
+  document.getElementById("backBtn").addEventListener("click", () => {
+    Sound.init(); Sound.tap();
+    if (state.submitted) setScreen("results");
+    else { state.q = 3; setScreen("q"); }
+  });
 }
 
 function renderCounting() {
@@ -584,7 +655,8 @@ async function finishVoting() {
     try { results = await fetchResults(); } catch (e2) { results = null; }
   }
   await minWait;
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ answers: state.answers })); } catch (e) {}
+  state.submitted = true;
+  try { localStorage.setItem(STORE_KEY, JSON.stringify({ answers: state.answers, id: state.voterId })); } catch (e) {}
   if (results) { state.results = results; } else { state.mode = "offline"; state.results = null; }
   Sound.boom();
   setScreen("results");
@@ -662,7 +734,10 @@ function renderResults() {
       ${[0, 1, 2, 3].map(chartHTML).join("")}
       <p class="status" id="status">${esc(statusLine())}</p>
       ${state.presenter ? "" : `<button class="primary" id="toEnd" type="button">${esc(t.toMessage)}</button>`}
+      ${state.presenter || state.answers.length !== 4 ? "" : `<button class="secondary" id="changeBtn" type="button">${esc(t.change)}</button>`}
     </section>`;
+  const changeBtn = document.getElementById("changeBtn");
+  if (changeBtn) changeBtn.addEventListener("click", () => { Sound.init(); Sound.tap(); setScreen("review"); });
   const btn = document.getElementById("toEnd");
   if (btn) btn.addEventListener("click", () => { Sound.init(); Sound.drum(); setScreen("end"); });
 
