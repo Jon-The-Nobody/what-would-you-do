@@ -256,44 +256,99 @@ const state = {
 };
 
 /* ---------------- audio: synthesised drums + heartbeat ---------------- */
+/* Phone speakers can't play deep bass, so every hit also carries overtones and the
+   master bus is gently saturated: the brain "hears" the low note from its harmonics. */
 const Sound = {
-  ctx: null, master: null, on: true,
-  init() {
+  ctx: null, master: null, verb: null, on: true,
+  init(ctxOverride) {
     if (this.ctx) { if (this.ctx.state === "suspended") this.ctx.resume(); return; }
+    // iPhone: play through the silent switch where Safari allows it
+    try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
     const C = window.AudioContext || window.webkitAudioContext;
-    if (!C) return;
-    this.ctx = new C();
-    const comp = this.ctx.createDynamicsCompressor();
-    comp.threshold.value = -14; comp.ratio.value = 4;
-    this.master = this.ctx.createGain();
-    this.master.gain.value = this.on ? 0.9 : 0;
-    this.master.connect(comp); comp.connect(this.ctx.destination);
+    if (!C && !ctxOverride) return;
+    const c = this.ctx = ctxOverride || new C();
+    const shaper = c.createWaveShaper(), curve = new Float32Array(1024);
+    for (let i = 0; i < 1024; i++) { const x = (i / 1023) * 2 - 1; curve[i] = Math.tanh(2.2 * x) / Math.tanh(2.2); }
+    shaper.curve = curve; shaper.oversample = "2x";
+    const comp = c.createDynamicsCompressor();
+    comp.threshold.value = -12; comp.ratio.value = 4;
+    this.master = c.createGain();
+    this.master.gain.value = this.on ? 0.85 : 0;
+    this.master.connect(shaper); shaper.connect(comp); comp.connect(c.destination);
+    // reverb: a short synthetic hall for the big hits
+    const len = Math.floor(c.sampleRate * 2.6), ir = c.createBuffer(2, len, c.sampleRate);
+    for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2); }
+    const conv = c.createConvolver(); conv.buffer = ir;
+    this.verb = c.createGain(); this.verb.gain.value = 0.5;
+    this.verb.connect(conv); conv.connect(this.master);
+    // unlock audio on iOS: a silent blip inside the tap
+    if (!ctxOverride) {
+      try { const b = c.createBuffer(1, 1, 22050), src = c.createBufferSource(); src.buffer = b; src.connect(c.destination); src.start(0); } catch (e) {}
+      if (c.state === "suspended") c.resume();
+    }
   },
   setOn(v) {
     this.on = v;
-    if (this.master) this.master.gain.setTargetAtTime(v ? 0.9 : 0, this.ctx.currentTime, 0.05);
+    if (this.master) this.master.gain.setTargetAtTime(v ? 0.85 : 0, this.ctx.currentTime, 0.05);
   },
   ready() { return this.ctx && this.on; },
-  thump(t, f0, f1, dur, gain) {
-    const c = this.ctx, o = c.createOscillator(), g = c.createGain();
-    o.type = "sine";
-    o.frequency.setValueAtTime(f0, t);
-    o.frequency.exponentialRampToValueAtTime(f1, t + dur * 0.55);
+  out(node, wet) {
+    node.connect(this.master);
+    if (wet) { const w = this.ctx.createGain(); w.gain.value = wet; node.connect(w); w.connect(this.verb); }
+  },
+  thump(t, f0, f1, dur, gain, wet = 0) {
+    const c = this.ctx, g = c.createGain();
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(gain, t + 0.006);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g); g.connect(this.master);
-    o.start(t); o.stop(t + dur + 0.05);
+    // the body plus two overtones that phone speakers can actually play
+    [[1, "sine", 1], [2.03, "triangle", 0.45], [3.1, "sine", 0.22]].forEach(([m, type, lvl]) => {
+      const o = c.createOscillator(), og = c.createGain();
+      o.type = type; og.gain.value = lvl;
+      o.frequency.setValueAtTime(f0 * m, t);
+      o.frequency.exponentialRampToValueAtTime(f1 * m, t + dur * 0.55);
+      o.connect(og); og.connect(g);
+      o.start(t); o.stop(t + dur + 0.05);
+    });
+    this.out(g, wet);
   },
-  noise(t, dur, gain, freq) {
-    const c = this.ctx, len = Math.floor(c.sampleRate * dur);
+  noise(t, dur, gain, freq, wet = 0) {
+    const c = this.ctx, len = Math.max(1, Math.floor(c.sampleRate * dur));
     const buf = c.createBuffer(1, len, c.sampleRate), d = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2);
     const src = c.createBufferSource(); src.buffer = buf;
     const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = freq;
     const g = c.createGain(); g.gain.value = gain;
-    src.connect(f); f.connect(g); g.connect(this.master);
+    src.connect(f); f.connect(g); this.out(g, wet);
     src.start(t);
+  },
+  tone(t, freq, dur, gain, wet = 0) {
+    // a held low note with a soft attack, for the "dum"
+    const c = this.ctx, g = c.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(gain, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    [[1, 0], [1.006, 0], [2, 0.5], [3, 0.25], [4, 0.12]].forEach(([m, lvl], i) => {
+      const o = c.createOscillator(), og = c.createGain();
+      o.type = i < 2 ? "sawtooth" : "sine"; og.gain.value = i < 2 ? 0.35 : lvl;
+      o.frequency.value = freq * m;
+      o.connect(og); og.connect(g);
+      o.start(t); o.stop(t + dur + 0.05);
+    });
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.setValueAtTime(1400, t); lp.frequency.exponentialRampToValueAtTime(260, t + dur);
+    g.connect(lp); this.out(lp, wet);
+  },
+  // "ta-DUM": a short sharp hit, then a big low boom with a held note and a long tail
+  tudum(when = 0) {
+    if (!this.ready()) return;
+    const t = this.ctx.currentTime + 0.01 + when;
+    this.thump(t, 230, 95, 0.22, 0.75, 0.25);       // ta
+    this.noise(t, 0.06, 0.35, 4200, 0.2);
+    const t2 = t + 0.3;
+    this.thump(t2, 150, 46, 1.6, 1.0, 0.55);         // DUM
+    this.noise(t2, 0.14, 0.4, 1400, 0.5);
+    this.tone(t2, 55, 2.4, 0.32, 0.6);               // low A, held
+    this.tone(t2, 82.4, 2.2, 0.18, 0.6);             // fifth above
   },
   heartbeat() {
     if (!this.ready()) return;
@@ -503,14 +558,14 @@ function renderQuestion() {
   let locked = false;
   app.querySelectorAll(".opt").forEach((btn) => btn.addEventListener("click", () => {
     if (locked) return; locked = true;
-    Sound.init(); Sound.tap();
+    Sound.init(); Sound.tudum();
     const i = Number(btn.dataset.i);
     app.querySelectorAll(".opt").forEach((b) => b.classList.add(b === btn ? "picked" : "faded"));
     state.answers[state.q] = LETTERS[i];
     setTimeout(() => {
       if (state.q < 3) { state.q += 1; setScreen("q"); }
       else finishVoting();
-    }, REDUCED ? 250 : 650);
+    }, REDUCED ? 250 : 900);
   }));
 }
 
